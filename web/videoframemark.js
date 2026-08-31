@@ -181,7 +181,13 @@ app.registerExtension({
       const r = origConfigure?.apply(this, arguments);
       // 恢复后 video 值兜底（见 onNodeCreated 中 ensureVideoValue 的说明）
       const vw = this.widgets?.find((w) => w.name === "video");
-      if (vw && vw.value == null) vw.value = vw.options?.values?.[0] ?? "";
+      if (vw) {
+        const vals = typeof vw.options?.values === "function" ? vw.options.values() : vw.options?.values;
+        const cur = vw.value;
+        if (cur == null || (Array.isArray(vals) && vals.length && !vals.includes(cur))) {
+          vw.value = (Array.isArray(vals) && vals[0]) ?? "";
+        }
+      }
       return r;
     };
 
@@ -350,10 +356,15 @@ app.registerExtension({
       setTimeout(loadVideo, 100);
 
       // 给 video 控件值兜底：input 目录无视频时组合框可能无值，序列化丢键会导致
-      // 服务端 "Required input is missing: video"（即使已接入上游输入）
+      // 服务端 "Required input is missing: video"（即使已接入上游输入）；
+      // 值不在可选列表（如工作流从别处拷来）时静默改成第一个可选项，
+      // 消除前端"值无效"的节点红框提示。
       const ensureVideoValue = () => {
-        if (videoWidget.value == null || videoWidget.value === undefined) {
-          videoWidget.value = videoWidget.options?.values?.[0] ?? "";
+        const vals = typeof videoWidget.options?.values === "function"
+          ? videoWidget.options.values() : videoWidget.options?.values;
+        const cur = videoWidget.value;
+        if (cur == null || (Array.isArray(vals) && vals.length && !vals.includes(cur))) {
+          videoWidget.value = (Array.isArray(vals) && vals[0]) ?? "";
         }
       };
       ensureVideoValue();
