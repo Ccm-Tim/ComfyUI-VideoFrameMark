@@ -178,7 +178,11 @@ app.registerExtension({
           info.widgets_values = [video, start, rec, fps];
         }
       }
-      return origConfigure?.apply(this, arguments);
+      const r = origConfigure?.apply(this, arguments);
+      // 恢复后 video 值兜底（见 onNodeCreated 中 ensureVideoValue 的说明）
+      const vw = this.widgets?.find((w) => w.name === "video");
+      if (vw && vw.value == null) vw.value = vw.options?.values?.[0] ?? "";
+      return r;
     };
 
     // ---- 上游输入执行后：加载 temp 预览 ----
@@ -277,11 +281,25 @@ app.registerExtension({
       node._vfmRefit = refitSize;
 
       // ---- 加载视频与元数据（文件模式） ----
+      // 记录帧恢复与视频解耦：即使没上传视频（上游输入场景），保存的记录帧也要恢复成记录行
+      let restored = false;
+      const restoreEntries = () => {
+        if (restored) return;
+        restored = true;
+        let saved = [];
+        try { saved = JSON.parse(recWidget?.value || "[]"); } catch (e) { /* 忽略 */ }
+        if (Array.isArray(saved) && saved.length) {
+          player.setEntries(saved);
+          syncRecordOutputs(node, player.getFrames());
+          refitSize();
+        }
+      };
+
       let loadSeq = 0;
       async function loadVideo() {
         const seq = ++loadSeq;
         const { filename, subfolder, type } = parseFileValue(videoWidget.value);
-        if (!filename) return;
+        if (!filename || filename.startsWith("（")) { restoreEntries(); return; }
 
         const params = new URLSearchParams({ filename, subfolder, type });
         const url = api.apiURL(`/view?${params.toString()}`);
@@ -298,17 +316,11 @@ app.registerExtension({
         if (!info || info.error) {
           // 元数据接口不可用时降级：仅播放，不启用帧功能
           player.setVideo(url, { fps: 0, total_frames: 0 });
+          restoreEntries();
           return;
         }
         player.setVideo(url, info);
-
-        // 恢复记录帧（工作流载入场景）
-        let saved = [];
-        try { saved = JSON.parse(recWidget?.value || "[]"); } catch (e) { /* 忽略 */ }
-        if (Array.isArray(saved) && saved.length) {
-          player.setEntries(saved);
-          syncRecordOutputs(node, player.getFrames());
-        }
+        restoreEntries(); // 在 setVideo 之后恢复，钳位与缩略图按新视频结算
 
         // 起始帧定位（不自动播放）
         const start = parseInt(startWidget?.value, 10);
@@ -336,6 +348,16 @@ app.registerExtension({
 
       // 上传/拖入视频后 combo 值更新有延迟，稍作等待再加载
       setTimeout(loadVideo, 100);
+
+      // 给 video 控件值兜底：input 目录无视频时组合框可能无值，序列化丢键会导致
+      // 服务端 "Required input is missing: video"（即使已接入上游输入）
+      const ensureVideoValue = () => {
+        if (videoWidget.value == null || videoWidget.value === undefined) {
+          videoWidget.value = videoWidget.options?.values?.[0] ?? "";
+        }
+      };
+      ensureVideoValue();
+      setTimeout(ensureVideoValue, 500);
 
       // 给一个合适的初始尺寸（高度按内容公式计算，避免初始即留白）
       const initH = desiredNodeH();
