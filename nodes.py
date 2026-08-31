@@ -81,6 +81,12 @@ if VideoComponents is None or VideoFromComponents is None:
 
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".wmv", ".flv")
 
+# input 目录没有任何视频文件时，组合框唯一的占位选项：
+# 保证「video」控件始终有可序列化的有效值，否则上游接入视频但未上传文件时，
+# 服务端校验会因 required 输入缺失 / 值为 None 而报错（即使该输入实际不会被用到）。
+NO_VIDEO_PLACEHOLDER = "（未上传视频：请接入上游输入，或上传视频文件）"
+NO_VIDEO_HINT = "未提供视频：请在节点上上传/选择视频文件，或接入上游「视频/图像」输入"
+
 
 # =====================================================================
 # 纯函数（不依赖 ComfyUI 运行时，方便单元测试）
@@ -172,7 +178,8 @@ def extract_frames_tensor(video_path, frame_indices):
 
 
 def parse_recorded_frames(raw, total_frames=0):
-    """解析前端传来的记录帧 JSON（兼容 [1,2,3] 与 [{"frame":1},...] 两种格式），按 total_frames 截断越界值。"""
+    """解析前端传来的记录帧 JSON（兼容 [1,2,3] 与 [{"frame":1},...] 两种格式）。
+    total_frames 已知时，越界帧号钳位到最大帧（与前端「视频变短时记录帧自动回退」一致）。"""
     if not raw:
         return []
     if not isinstance(raw, str):
@@ -190,7 +197,7 @@ def parse_recorded_frames(raw, total_frames=0):
         if idx < 0:
             continue
         if total_frames and idx >= total_frames:
-            continue
+            idx = total_frames - 1  # 越界回退到最大帧，而不是丢弃该条记录
         indices.append(idx)
     return indices
 
@@ -247,9 +254,15 @@ class LoadVideoFrameMark:
             files = folder_paths.filter_files_content_types(os.listdir(input_dir), ["video"])
             files = [f for f in files if os.path.isfile(os.path.join(input_dir, f))]
         except Exception:
-            files = [f for f in os.listdir(input_dir)
-                     if os.path.isfile(os.path.join(input_dir, f))
-                     and f.lower().endswith(VIDEO_EXTENSIONS)]
+            try:
+                files = [f for f in os.listdir(input_dir)
+                         if os.path.isfile(os.path.join(input_dir, f))
+                         and f.lower().endswith(VIDEO_EXTENSIONS)]
+            except Exception:
+                files = []
+        if not files:
+            # 目录无视频时给一个占位选项，保证控件值可序列化（配合 VALIDATE_INPUTS 放行上游输入场景）
+            files = [NO_VIDEO_PLACEHOLDER]
         return {
             "required": {
                 "video": (sorted(files), {"video_upload": True}),
@@ -326,6 +339,8 @@ class LoadVideoFrameMark:
             need_preview = True
         else:
             # —— 文件模式（原有行为）——
+            if not video or video == NO_VIDEO_PLACEHOLDER:
+                raise ValueError(NO_VIDEO_HINT)
             video_path = folder_paths.get_annotated_filepath(video)
             if not os.path.isfile(video_path):
                 raise FileNotFoundError("视频文件不存在: %s" % video)
@@ -375,10 +390,18 @@ class LoadVideoFrameMark:
         return "%s|%s|%s" % (mtime, start_frame, recorded_frames)
 
     @classmethod
-    def VALIDATE_INPUTS(cls, video, **kwargs):
-        # 接入了上游视频/图像时不再校验文件
-        if isinstance(kwargs.get("视频"), (list, tuple)) or isinstance(kwargs.get("图像"), (list, tuple)):
+    def VALIDATE_INPUTS(cls, video, input_types=None, **kwargs):
+        # 接入了上游视频/图像时不再校验文件（video 控件值允许是占位项或无效值）。
+        # 兼容两种链接传参：旧版把链接作为 [节点id, 插槽] 列表直接传入；
+        # 新版（v0.33+）校验阶段链接尚未解析、值为 None，需通过 input_types 判断是否接线。
+        linked = input_types if isinstance(input_types, dict) else {}
+        upstream = ("视频" in linked or "图像" in linked
+                    or isinstance(kwargs.get("视频"), (list, tuple))
+                    or isinstance(kwargs.get("图像"), (list, tuple)))
+        if upstream:
             return True
+        if not video or video == NO_VIDEO_PLACEHOLDER:
+            return NO_VIDEO_HINT
         if not folder_paths.exists_annotated_filepath(video):
             return "视频文件无效: %s" % video
         return True
