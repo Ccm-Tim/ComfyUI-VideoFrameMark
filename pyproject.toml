@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-videoframemark"
 description = "ComfyUI 自定义节点：加载视频（帧标记）——帧级定位播放、记录帧标记、记录帧独立图像输出"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = []
 
 [tool.comfy]
