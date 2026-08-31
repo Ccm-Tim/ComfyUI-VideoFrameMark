@@ -67,7 +67,6 @@ export class VideoFramePlayer {
     this.totalFrames = 0;
     this.videoAspect = 0;      // 高/宽，用于外层计算控件高度
     this.entries = [];        // [{ frame:number, thumb:string|null }]
-    this._pendingEntries = null;
     this._dragging = false;
     this._wasPlaying = false;
     this._hiddenVideo = null; // 用于改帧后重新截取缩略图，不打扰主播放器
@@ -84,7 +83,7 @@ export class VideoFramePlayer {
     container.innerHTML = `
       <div class="vfm-video-wrap">
         <video class="vfm-video" preload="auto" playsinline></video>
-        <button class="vfm-record-btn" title="记录当前画面所在帧">◉ 记录帧</button>
+        <button class="vfm-record-btn" title="记录当前画面所在帧（未加载视频时按「跳转至帧」输入框的帧数添加）">◉ 记录帧</button>
         <div class="vfm-frame-badge">帧 - / - · -</div>
       </div>
       <div class="vfm-controls">
@@ -92,7 +91,7 @@ export class VideoFramePlayer {
         <input type="range" class="vfm-slider" min="0" max="0" step="1" value="0">
       </div>
       <div class="vfm-controls">
-        <span class="vfm-label">加载视频后可按帧拖动播放</span>
+        <span class="vfm-label">未加载视频也可添加记录帧；加载后可按帧拖动播放</span>
       </div>
       <div class="vfm-seek-row">
         <span>跳转至帧</span>
@@ -202,10 +201,17 @@ export class VideoFramePlayer {
     this.slider.max = String(Math.max(0, this.totalFrames - 1));
     this.slider.value = "0";
     this.seekInput.max = String(Math.max(0, this.totalFrames - 1));
-    if (this._pendingEntries) {
-      const pending = this._pendingEntries;
-      this._pendingEntries = null;
-      this.setEntries(pending);
+    // 已有记录帧按新视频结算：超出总帧数的记录回退钳位到最大帧（写回），
+    // 未超出的保持帧数；全部记录按新视频重新截取缩略图
+    if (this.entries.length) {
+      let changed = false;
+      this.entries.forEach((e) => {
+        const f = this.clampFrame(e.frame);
+        if (f !== e.frame) { e.frame = f; changed = true; }
+      });
+      this._renderList();
+      this._refreshThumbs();
+      if (changed) this._notify(); // 钳位写回同步到 recorded_frames JSON 与输出插口标签
     }
     this._updateLabel();
   }
@@ -348,23 +354,23 @@ export class VideoFramePlayer {
   }
 
   // ---------------------------------------------------------------- 记录帧
+  /**
+   * 记录帧。有视频时记录当前画面帧并截取缩略图；
+   * 无视频时也允许添加：帧数取「跳转至帧」输入框的值，缩略图留空（待视频就绪后自动补抓）。
+   */
   recordCurrentFrame() {
-    if (!this.video.src || !this.totalFrames) return;
-    const frame = this.currentFrame();
-    const thumb = this._drawThumb(this.video);
+    const hasVideo = !!this.video.src && this.totalFrames > 0;
+    const frame = hasVideo
+      ? this.currentFrame()
+      : Math.max(0, parseInt(this.seekInput.value, 10) || 0);
+    const thumb = hasVideo ? this._drawThumb(this.video) : null;
     this.entries.push({ frame, thumb });
     this._renderList();
     this._notify();
   }
 
-  /** 恢复记录帧（如从工作流读取），自动补抓缩略图 */
-  setEntries(frames) {
-    if (!this.video.src) { this._pendingEntries = frames; return; }
-    this.entries = (frames || [])
-      .map((v) => (typeof v === "object" && v !== null ? v.frame : v))
-      .filter((v) => Number.isFinite(Number(v)))
-      .map((v) => ({ frame: this.clampFrame(Number(v)), thumb: null }));
-    this._renderList();
+  /** 为所有缺缩略图的记录补抓画面（无视频时 _captureAt 直接返回 null，安全） */
+  _refreshThumbs() {
     this.entries.forEach((entry, i) => {
       this._captureAt(entry.frame).then((thumb) => {
         if (this.entries[i] === entry && thumb) {
@@ -374,6 +380,22 @@ export class VideoFramePlayer {
         }
       });
     });
+  }
+
+  /** 恢复记录帧（如从工作流读取）。无视频也能建立记录行；有视频则补抓缩略图 */
+  setEntries(frames) {
+    let changed = false;
+    this.entries = (frames || [])
+      .map((v) => (typeof v === "object" && v !== null ? v.frame : v))
+      .filter((v) => Number.isFinite(Number(v)))
+      .map((v) => {
+        const f = this.clampFrame(Number(v));
+        if (f !== Number(v)) changed = true;
+        return { frame: f, thumb: null };
+      });
+    this._renderList();
+    this._refreshThumbs();
+    if (changed) this._notify(); // 钳位写回
   }
 
   getFrames() {
@@ -408,7 +430,7 @@ export class VideoFramePlayer {
       input.type = "number";
       input.className = "vfm-num-input vfm-frame-input";
       input.min = "0";
-      input.max = String(Math.max(0, this.totalFrames - 1));
+      if (this.totalFrames > 0) input.max = String(this.totalFrames - 1); // 无视频时不设上限，任意填写
       input.step = "1";
       input.value = String(entry.frame);
       input.addEventListener("change", () => {
@@ -423,7 +445,7 @@ export class VideoFramePlayer {
       });
       const total = document.createElement("span");
       total.className = "vfm-row-total";
-      total.textContent = `/ ${this.totalFrames - 1}`;
+      total.textContent = this.totalFrames > 0 ? `/ ${this.totalFrames - 1}` : "/ ?";
       info.append(label, input, total);
 
       const del = document.createElement("button");
