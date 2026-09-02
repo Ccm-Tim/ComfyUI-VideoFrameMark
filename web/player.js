@@ -126,10 +126,12 @@ export class VideoFramePlayer {
     });
 
     // 帧级滑块：拖动时实时定位（rAF 节流，避免解码风暴），拖完恢复原播放状态
-    this.slider.addEventListener("pointerdown", () => {
+    this.slider.addEventListener("pointerdown", (e) => {
       this._dragging = true;
       this._wasPlaying = !this.video.paused;
       this.video.pause();
+      // 指针捕获：保证在滑块外松手也能收到 pointerup，_dragging 不卡死
+      try { this.slider.setPointerCapture(e.pointerId); } catch (_) { /* 忽略 */ }
     });
     this.slider.addEventListener("input", () => {
       const f = parseInt(this.slider.value, 10);
@@ -149,6 +151,11 @@ export class VideoFramePlayer {
     };
     this.slider.addEventListener("pointerup", endDrag);
     this.slider.addEventListener("change", endDrag);
+    this.slider.addEventListener("pointercancel", endDrag);
+
+    // 视频出错/卸载时清空待 seek，终止可能空转的 rAF 链
+    this.video.addEventListener("error", () => this._clearPendingSeek());
+    this.video.addEventListener("emptied", () => this._clearPendingSeek());
 
     // timeupdate 频率高，用 rAF 合并更新，避免每帧强制写 DOM
     this.video.addEventListener("timeupdate", () => {
@@ -197,6 +204,7 @@ export class VideoFramePlayer {
     const w = Number(info?.width) || 0, h = Number(info?.height) || 0;
     if (w && h) this.videoAspect = h / w;
     this._capCache.clear(); // 换视频后旧截帧缓存失效
+    this._clearPendingSeek(); // 换视频时终止旧视频上可能卡住的 seek 链
     this.video.src = url;
     this.slider.max = String(Math.max(0, this.totalFrames - 1));
     this.slider.value = "0";
@@ -239,23 +247,42 @@ export class VideoFramePlayer {
   /**
    * 拖动滑块时的节流 seek：rAF 合并高频 input 事件，
    * 且上一次 seek 未完成（seeking）时跳过，避免大视频解码风暴导致卡顿。
+   * 防卡死：seeking 持续超过 2s（视频出错/源被替换导致 seek 永不完成）时
+   * 丢弃待 seek 并终止 rAF 链，避免链条无限空转累积拖垮主线程。
    */
   _queueSeek(frame) {
     this._pendingSeek = frame;
     if (this._seekRaf) return;
-    const step = () => {
+    let waitStart = 0;
+    const step = (ts) => {
       this._seekRaf = 0;
       if (this._pendingSeek == null) return;
       if (this.video.seeking) {
+        const now = ts || performance.now();
+        if (!waitStart) waitStart = now;
+        if (now - waitStart > 2000) {
+          this._pendingSeek = null; // seek 卡死，终止链条
+          return;
+        }
         this._seekRaf = requestAnimationFrame(step);
         return;
       }
+      waitStart = 0;
       const f = this._pendingSeek;
       this._pendingSeek = null;
       this._seekTimeOnly(f);
       if (this._pendingSeek != null) this._seekRaf = requestAnimationFrame(step);
     };
     this._seekRaf = requestAnimationFrame(step);
+  }
+
+  /** 清空待 seek 并取消 rAF 链（换视频 / 视频出错时调用） */
+  _clearPendingSeek() {
+    this._pendingSeek = null;
+    if (this._seekRaf) {
+      cancelAnimationFrame(this._seekRaf);
+      this._seekRaf = 0;
+    }
   }
 
   /** 跳转到指定帧；autoplay=true 时从该帧起播，false 时暂停定格 */
