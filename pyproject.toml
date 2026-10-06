@@ -1,10 +1,12 @@
 [project]
 name = "comfyui-videoframemark"
 description = "ComfyUI 自定义节点：加载视频（帧标记）——帧级定位播放、记录帧标记、记录帧独立图像输出"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = []
 
 [tool.comfy]
+# 发布到 ComfyUI Registry（https://registry.comfy.org）前：
+# 用 GitHub 账号在官网注册 publisher，把分配的 ID 填到下面（当前留空 = 暂不发布）
 PublisherId = ""
 DisplayName = "ComfyUI-VideoFrameMark（加载视频·帧标记）"
 Icon = ""

@@ -28,6 +28,7 @@ const VFM_CSS = `
 .vfm-btn:hover { background:#3a3a3a; border-color:#888; }
 .vfm-slider { flex:1; min-width:60px; accent-color:#4f9ff5; cursor:pointer; }
 .vfm-label { color:#9fd3ff; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.vfm-refresh-btn { margin-left:auto; }
 .vfm-seek-row { display:flex; align-items:center; gap:6px; }
 .vfm-num-input { width:76px; background:#1c1c1c; color:#eee; border:1px solid #555;
   border-radius:5px; padding:3px 6px; font-size:12px; }
@@ -92,6 +93,7 @@ export class VideoFramePlayer {
       </div>
       <div class="vfm-controls">
         <span class="vfm-label">未加载视频也可添加记录帧；加载后可按帧拖动播放</span>
+        <button class="vfm-btn vfm-refresh-btn" title="在 output 目录中找最近生成的视频，复制到 input 并加载到本节点（与手动上传效果相同）">⟳ 最新输出</button>
       </div>
       <div class="vfm-seek-row">
         <span>跳转至帧</span>
@@ -109,6 +111,7 @@ export class VideoFramePlayer {
     this.playBtn = $(".vfm-play");
     this.slider = $(".vfm-slider");
     this.label = $(".vfm-label");
+    this.refreshBtn = $(".vfm-refresh-btn");
     this.seekInput = $(".vfm-seek-input");
     this.seekBtn = $(".vfm-seek-btn");
     this.seekPlayBtn = $(".vfm-seek-play-btn");
@@ -191,6 +194,29 @@ export class VideoFramePlayer {
 
     // 记录帧
     this.recordBtn.addEventListener("click", () => this.recordCurrentFrame());
+
+    // 「⟳ 最新输出」：导入 output 最新视频（具体逻辑由扩展层 onRefresh 实现）
+    this.refreshBtn.addEventListener("click", async () => {
+      if (this._refreshing) return;
+      this._refreshing = true;
+      const old = this.refreshBtn.textContent;
+      this.refreshBtn.textContent = "⟳ 导入中…";
+      this.refreshBtn.disabled = true;
+      try {
+        await this.opts.onRefresh?.();
+      } finally {
+        this._refreshing = false;
+        this.refreshBtn.textContent = old;
+        this.refreshBtn.disabled = false;
+      }
+    });
+  }
+
+  /** 在信息行短暂显示提示文字，随后自动恢复常规帧信息 */
+  showHint(text, ms = 2500) {
+    this.label.textContent = text;
+    clearTimeout(this._hintTimer);
+    this._hintTimer = setTimeout(() => this._updateLabel(), ms);
   }
 
   // ---------------------------------------------------------------- 视频加载

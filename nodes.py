@@ -11,14 +11,18 @@ ComfyUI-VideoFrameMark 后端节点
   - 记录帧（帧标记）：按帧号抽取画面，提供汇总批次输出 + 每条记录独立输出
   - /videoframemark/info 路由：供前端获取 fps / 总帧数 / 位深度等元数据
 
-适配 ComfyUI v0.33.3（经典 NODE_CLASS_MAPPINGS 注册方式，该版本仍完整支持）。
+兼容 ComfyUI v0.33.3 ~ v0.38.2（实测：经典 NODE_CLASS_MAPPINGS 注册方式、
+comfy_api.latest 视频类型、RETURN_TYPES 动态索引校验、input_types 校验传参均仍支持）。
 """
 
 import os
 import json
 import re
 import glob
+import time
 import uuid
+import shutil
+import logging
 from fractions import Fraction
 
 import torch
@@ -143,40 +147,6 @@ def probe_video_info(video_path):
     return info
 
 
-def extract_frames_tensor(video_path, frame_indices):
-    """
-    按帧号（0 起）从视频文件抽取画面，返回 (N, H, W, 3) float32 [0,1] 张量。
-    frame_indices 可含重复项与乱序，输出顺序与输入一一对应；越界帧号自动忽略。
-    """
-    import av
-
-    with av.open(video_path, mode="r") as container:
-        stream = container.streams.video[0]
-        height = int(stream.codec_context.height or 0)
-        width = int(stream.codec_context.width or 0)
-
-        if not frame_indices:
-            return torch.zeros((0, height, width, 3), dtype=torch.float32)
-
-        wanted = {}
-        for idx in frame_indices:
-            if isinstance(idx, int) and idx >= 0:
-                wanted[idx] = None  # 去重
-
-        decoded = {}
-        for i, frame in enumerate(container.decode(stream)):
-            if i in wanted and i not in decoded:
-                arr = frame.to_ndarray(format="rgb24")
-                decoded[i] = torch.from_numpy(arr).float() / 255.0
-                if len(decoded) == len(wanted):
-                    break
-
-    ordered = [decoded[i] for i in frame_indices if i in decoded]
-    if not ordered:
-        return torch.zeros((0, height, width, 3), dtype=torch.float32)
-    return torch.stack(ordered, dim=0)
-
-
 def parse_recorded_frames(raw, total_frames=0):
     """解析前端传来的记录帧 JSON（兼容 [1,2,3] 与 [{"frame":1},...] 两种格式）。
     total_frames 已知时，越界帧号钳位到最大帧（与前端「视频变短时记录帧自动回退」一致）。"""
@@ -202,6 +172,117 @@ def parse_recorded_frames(raw, total_frames=0):
     return indices
 
 
+def find_latest_video(root_dir):
+    """在 root_dir（含子目录）中找 mtime 最新的视频文件，返回绝对路径或 None。"""
+    best, best_mtime = None, -1.0
+    for dirpath, _dirnames, filenames in os.walk(root_dir):
+        for name in filenames:
+            if name.lower().endswith(VIDEO_EXTENSIONS):
+                p = os.path.join(dirpath, name)
+                try:
+                    m = os.path.getmtime(p)
+                except OSError:
+                    continue
+                if m > best_mtime:
+                    best, best_mtime = p, m
+    return best
+
+
+IMPORT_MARK_FILE = ".vfm_imported.json"
+
+
+def _load_import_mark():
+    """读取「本插件导入过的 input 文件名」清单（文件损坏/不存在按空清单处理）。"""
+    path = os.path.join(folder_paths.get_input_directory(), IMPORT_MARK_FILE)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def _save_import_mark(names):
+    path = os.path.join(folder_paths.get_input_directory(), IMPORT_MARK_FILE)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(sorted(names), f, ensure_ascii=False)
+    except OSError:
+        pass  # 清单写失败只影响下次的同名判定策略，不影响本次导入
+
+
+def _find_own_copy(marks, base):
+    """在导入清单内找 base 的本插件时间戳副本（原名_数字.ext），返回文件名或 None。
+
+    清单损坏重建后，清单丢失前导入过的素材在新清单中无记录（对应关系断裂），
+    若不找回旧副本，该素材每次更新都会另存新副本导致堆积。
+    清单内的条目均由本插件写入，按命名规则匹配不会误伤用户文件。
+    """
+    stem, ext = os.path.splitext(base)
+    prefix = stem + "_"
+    for name in marks:
+        if name.startswith(prefix) and name.endswith(ext):
+            mid = name[len(prefix):len(name) - len(ext)] if ext else name[len(prefix):]
+            if mid.isdigit():
+                return name
+    return None
+
+
+def import_output_video_to_input(src_path):
+    """把 output 里的视频复制到 input 根目录（供节点按文件模式加载）。
+
+    同名文件视为同一素材，反复点击不会堆积副本：
+      - 同名且同大小 → 已导入过，直接复用（零拷贝）；
+      - 同名且是本插件此前导入过的（在导入清单中）→ 视为重新生成的同名新版本，
+        原子替换原位更新（先写 .vfm_tmp 再 os.replace，读方 /view 要么旧要么新），
+        input 中始终只保留一份；
+      - 同名但不在导入清单 → 可能是用户手动上传的同名素材，绝不覆盖；若清单内已有
+        该素材的时间戳副本（清单损坏重建后对应关系断裂的场景）则覆盖更新该副本，
+        否则加时间戳后缀另存新副本。
+    不同文件名（如 ComfyUI 自增序号命名）按新素材正常新增。
+    返回 input 目录下的文件名。
+    """
+    input_dir = folder_paths.get_input_directory()
+    base = os.path.basename(src_path)
+    dst = os.path.join(input_dir, base)
+    marks = {n for n in _load_import_mark()
+             if os.path.exists(os.path.join(input_dir, n))}  # 顺手清掉已不存在的记录
+
+    if os.path.exists(dst):
+        try:
+            if os.path.getsize(dst) == os.path.getsize(src_path):
+                # 同名同大小：当前已等效，直接复用。不把该文件纳入导入清单——
+                # 若它本是用户手动上传的同名同大小文件，纳入清单会导致其日后
+                # 内容变化时被当作「插件导入过的旧版」而覆盖
+                return base
+        except OSError:
+            pass
+        if base not in marks:
+            own = _find_own_copy(marks, base)
+            if own is not None:
+                # 清单重建/用户同名场景：复用同素材已有的时间戳副本，覆盖更新不再新建
+                base = own
+                dst = os.path.join(input_dir, base)
+            else:
+                stem, ext = os.path.splitext(base)
+                base = "%s_%d%s" % (stem, int(time.time()), ext)
+                dst = os.path.join(input_dir, base)
+
+    tmp = dst + ".vfm_tmp"
+    try:
+        shutil.copy2(src_path, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    marks.add(base)
+    _save_import_mark(marks)
+    return base
+
+
 def make_video_from_components(images, audio, fps, bit_depth=8):
     """由图像批次（+可选音频）构建视频对象。"""
     comps = VideoComponents(images=images, audio=audio, frame_rate=Fraction(float(fps)).limit_denominator(100000))
@@ -213,16 +294,28 @@ def make_video_from_components(images, audio, fps, bit_depth=8):
         return VideoFromComponents(comps)
 
 
-def save_preview_temp(video_obj, prefix="vfm_preview_"):
-    """把有效视频保存到 temp 目录供前端预览，返回 ui 消息字段；同时清理历史预览文件。"""
+def save_preview_temp(video_obj, prefix="vfm_preview_", max_age=900, fast=False):
+    """把有效视频保存到 temp 目录供前端预览，返回 ui 消息字段。
+
+    - 只清理超过 max_age 秒的历史预览（同一工作流多个本节点实例的预览互不干扰，
+      不会出现后执行节点删掉先执行节点正在播放的预览文件的情况）；
+    - fast=True（合成视频对象 VideoFromComponents）时传 preset=ultrafast：
+      预览编码速度可提升数倍，画质对预览场景足够；文件源对象不传该参数，
+      save_to 对文件源默认走流复制（remux，不重编码，本身已很快）。
+    """
     temp_dir = folder_paths.get_temp_directory()
+    now = time.time()
     for old in glob.glob(os.path.join(temp_dir, prefix + "*.mp4")):
         try:
-            os.remove(old)
+            if now - os.path.getmtime(old) > max_age:
+                os.remove(old)
         except OSError:
             pass
     filename = prefix + uuid.uuid4().hex[:8] + ".mp4"
-    video_obj.save_to(os.path.join(temp_dir, filename))
+    if fast:
+        video_obj.save_to(os.path.join(temp_dir, filename), preset="ultrafast")
+    else:
+        video_obj.save_to(os.path.join(temp_dir, filename))
     return [{"filename": filename, "subfolder": "", "type": "temp"}]
 
 
@@ -316,6 +409,7 @@ class LoadVideoFrameMark:
         audio_in = kwargs.get("音频")
 
         need_preview = False
+        preview_fast = False  # 合成视频对象编码预览时用 ultrafast 提速；文件源走 remux 无需提速
 
         if video_in is not None:
             # —— 上游视频输入 ——
@@ -325,8 +419,11 @@ class LoadVideoFrameMark:
             bit_depth = int(video_in.get_bit_depth())
             total_frames = int(images.shape[0])
             audio = audio_in if audio_in is not None else comp.audio
-            video_obj = video_in if audio_in is None else make_video_from_components(
-                images, audio, comp.frame_rate, bit_depth)
+            if audio_in is None:
+                video_obj = video_in  # 文件源对象：save_to 走流复制，快
+            else:
+                video_obj = make_video_from_components(images, audio, comp.frame_rate, bit_depth)
+                preview_fast = True
             need_preview = True
         elif images_in is not None:
             # —— 图像批次输入（可配音频）——
@@ -337,6 +434,7 @@ class LoadVideoFrameMark:
             audio = audio_in
             video_obj = make_video_from_components(images, audio, fps_val, bit_depth)
             need_preview = True
+            preview_fast = True
         else:
             # —— 文件模式（原有行为）——
             if not video or video == NO_VIDEO_PLACEHOLDER:
@@ -355,9 +453,14 @@ class LoadVideoFrameMark:
                 audio = audio_in
                 video_obj = make_video_from_components(images, audio_in, comp.frame_rate, bit_depth)
                 need_preview = True
+                preview_fast = True
 
         # —— 记录帧：汇总批次 + 每条记录独立输出 ——
         indices = parse_recorded_frames(recorded_frames, total_frames)
+        if images.shape[0] <= 0:
+            # 空批次（上游图像为 0 帧 / 视频解出 0 帧）无帧可取；
+            # 前端在无视频时允许记录任意帧号，直接索引空张量会 IndexError
+            indices = []
         if indices:
             recorded_batch = images[torch.tensor(indices, dtype=torch.long)]
             singles = [images[i:i + 1] for i in indices]
@@ -368,14 +471,19 @@ class LoadVideoFrameMark:
         # —— 上游输入场景：保存 temp 预览供前端播放器加载 ——
         ui = {}
         if need_preview:
-            h, w = int(images.shape[1]), int(images.shape[2])
-            ui["vfm_preview"] = save_preview_temp(video_obj)
-            ui["vfm_info"] = [{
-                "fps": fps_val, "total_frames": total_frames,
-                "width": w, "height": h,
-                "duration": (total_frames / fps_val) if fps_val else 0.0,
-                "bit_depth": bit_depth,
-            }]
+            try:
+                h, w = int(images.shape[1]), int(images.shape[2])
+                ui["vfm_preview"] = save_preview_temp(video_obj, fast=preview_fast)
+                ui["vfm_info"] = [{
+                    "fps": fps_val, "total_frames": total_frames,
+                    "width": w, "height": h,
+                    "duration": (total_frames / fps_val) if fps_val else 0.0,
+                    "bit_depth": bit_depth,
+                }]
+            except Exception as e:  # noqa
+                # 预览生成失败不影响节点正常输出，仅前端播放器没有新预览可加载
+                logging.warning("[VideoFrameMark] 生成 temp 预览失败（不影响节点输出）: %s", e)
+                ui = {}
 
         result = (video_obj, images, audio, fps_val, bit_depth, total_frames,
                   recorded_batch, *singles)
@@ -394,7 +502,15 @@ class LoadVideoFrameMark:
         # 接入了上游视频/图像时不再校验文件（video 控件值允许是占位项或无效值）。
         # 兼容两种链接传参：旧版把链接作为 [节点id, 插槽] 列表直接传入；
         # 新版（v0.33+）校验阶段链接尚未解析、值为 None，需通过 input_types 判断是否接线。
+        # input_types 是「已接线输入名 → 上游实际输出类型」的字典（v0.38.2 传参为
+        # [dict] 列表包裹、经批量机制展开后仍是 dict，isinstance 判断两种都兼容）。
         linked = input_types if isinstance(input_types, dict) else {}
+        # 主动校验连线类型：声明 input_types 后 ComfyUI 会跳过内置类型校验，
+        # 接错类型若不在此拦截，会拖到执行期才报错（报错位置离原因很远）
+        for name, want in (("视频", "VIDEO"), ("图像", "IMAGE"), ("音频", "AUDIO")):
+            got = linked.get(name)
+            if got is not None and got != want:
+                return "「%s」输入类型不匹配：需要 %s，实际收到 %s" % (name, want, got)
         upstream = ("视频" in linked or "图像" in linked
                     or isinstance(kwargs.get("视频"), (list, tuple))
                     or isinstance(kwargs.get("图像"), (list, tuple)))
@@ -460,6 +576,25 @@ def register_routes():
         except Exception as e:  # noqa
             return web.json_response({"error": "probe failed: %s" % e}, status=500)
         info["filename"] = filename
+        return web.json_response(info)
+
+    @PromptServer.instance.routes.post("/videoframemark/import_latest_output")
+    async def videoframemark_import_latest_output(request):
+        """把 output 目录中最近生成的视频复制到 input 并返回文件名与元数据。
+
+        供前端「⟳ 最新输出」按钮调用：导入后节点按文件模式加载，
+        记录帧帧号与执行结果完全一致（与手动上传视频行为相同）。
+        """
+        src = find_latest_video(folder_paths.get_output_directory())
+        if src is None:
+            return web.json_response({"error": "output 目录中没有视频文件"}, status=404)
+        try:
+            filename = import_output_video_to_input(src)
+            info = probe_video_info(folder_paths.get_annotated_filepath(filename))
+        except Exception as e:  # noqa
+            return web.json_response({"error": "import failed: %s" % e}, status=500)
+        info.update({"filename": filename, "subfolder": "",
+                     "source": os.path.basename(src)})
         return web.json_response(info)
 
 

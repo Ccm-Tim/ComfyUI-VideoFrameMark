@@ -11,6 +11,9 @@ import { VideoFramePlayer } from "./player.js";
 
 const NODE_TYPE = "VideoFrameMark_LoadVideo";
 const BASE_OUTPUT_COUNT = 7; // 视频/图像/音频/帧率/位深度/总帧数/记录帧图像
+// 与后端 nodes.py 的 NO_VIDEO_PLACEHOLDER 保持完全一致（修改需两处同步）。
+// 前端用它精确判断「video 控件当前值是占位符」而非真实文件，避免靠文案开头猜测。
+const NO_VIDEO_PLACEHOLDER = "（未上传视频：请接入上游输入，或上传视频文件）";
 
 /** 解析 widget 值，如 "sub/dir/xx.mp4 [input]" → { filename, subfolder, type } */
 function parseFileValue(value) {
@@ -276,6 +279,7 @@ app.registerExtension({
         onResize() {
           refitSize(); // 视频宽高比就绪/变化
         },
+        onRefresh: () => importLatestOutput(),
       });
       node._vfmPlayer = player;
 
@@ -305,7 +309,7 @@ app.registerExtension({
       async function loadVideo() {
         const seq = ++loadSeq;
         const { filename, subfolder, type } = parseFileValue(videoWidget.value);
-        if (!filename || filename.startsWith("（")) { restoreEntries(); return; }
+        if (!filename || filename === NO_VIDEO_PLACEHOLDER) { restoreEntries(); return; }
 
         const params = new URLSearchParams({ filename, subfolder, type });
         const url = api.apiURL(`/view?${params.toString()}`);
@@ -342,6 +346,33 @@ app.registerExtension({
         loadVideo();
       };
 
+      // ---- 「⟳ 最新输出」：把 output 目录最近生成的视频导入本节点 ----
+      // 后端把文件复制到 input 并返回元数据；之后与手动上传行为完全一致，
+      // 记录帧帧号与执行结果不会错位。
+      async function importLatestOutput() {
+        let data = null;
+        try {
+          const res = await api.fetchApi("/videoframemark/import_latest_output", { method: "POST" });
+          if (res.ok) data = await res.json();
+        } catch (e) {
+          console.warn("[VideoFrameMark] 导入最新输出视频失败：", e);
+        }
+        if (!data || data.error) {
+          player.showHint(data?.error ? `导入失败：${data.error}` : "output 目录暂无视频");
+          return;
+        }
+        // 文件名加入 combo 可选列表（数组时），消除前端“值不在列表”红框
+        const vals = videoWidget.options?.values;
+        if (Array.isArray(vals) && !vals.includes(data.filename)) {
+          vals.push(data.filename);
+          vals.sort();
+        }
+        videoWidget._vfmKeepValue = true; // 豁免 ensureVideoValue 的兜底覆盖
+        videoWidget.value = data.filename;
+        loadVideo();
+        player.showHint(`已导入：${data.source || data.filename}`);
+      }
+
       // 起始帧 widget 改动时联动定位
       if (startWidget) {
         const origStartCb = startWidget.callback;
@@ -360,6 +391,7 @@ app.registerExtension({
       // 值不在可选列表（如工作流从别处拷来）时静默改成第一个可选项，
       // 消除前端"值无效"的节点红框提示。
       const ensureVideoValue = () => {
+        if (videoWidget._vfmKeepValue) return; // 刚导入的 output 视频真实存在于 input，保留
         const vals = typeof videoWidget.options?.values === "function"
           ? videoWidget.options.values() : videoWidget.options?.values;
         const cur = videoWidget.value;
