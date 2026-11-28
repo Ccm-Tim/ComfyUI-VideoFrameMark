@@ -182,6 +182,7 @@ app.registerExtension({
         }
       }
       const r = origConfigure?.apply(this, arguments);
+      this._vfmFresh = false; // 从工作流数据恢复的节点，尺寸以保存的为准
       // 恢复后 video 值兜底（见 onNodeCreated 中 ensureVideoValue 的说明）
       const vw = this.widgets?.find((w) => w.name === "video");
       if (vw) {
@@ -219,6 +220,7 @@ app.registerExtension({
       const startWidget = node.widgets?.find((w) => w.name === "start_frame");
       const recWidget = node.widgets?.find((w) => w.name === "recorded_frames");
       if (!videoWidget) return r;
+      node._vfmFresh = true; // 新建节点；随后若被 configure（从工作流恢复）会置回 false
 
       // 记录帧 JSON 由面板自动维护，对用户隐藏（仍会随工作流序列化）
       hideWidget(recWidget);
@@ -237,6 +239,7 @@ app.registerExtension({
       const BASE_INPUT_SLOTS = 3; // 视频/图像/音频输入插口
 
       const container = document.createElement("div");
+      let domWidget = null; // 在下方创建；前面的闭包要用
 
       const widgetHeight = (width) => {
         const w = Math.max(0, (Number(width) || node.size?.[0] || 430) - SIDE_PAD);
@@ -247,18 +250,133 @@ app.registerExtension({
         return Math.ceil(vh + FIXED_H + listH);
       };
 
-      // 节点期望总高 = 插口区 + 播放器控件 + 底部余量（与 litegraph 布局实测一致）
+      // 节点高度估算 = 插口区 + 播放器控件 + 底部余量（用于初始尺寸；新布局引擎下的贴合高度见 snugNodeH）
       const desiredNodeH = () => {
         const slots = Math.max(BASE_INPUT_SLOTS, node.outputs?.length || 0);
         return slots * SLOT_H + 102 + widgetHeight(node.size[0]) + 12;
       };
 
-      // litegraph 布局"只增不减"：内容变高时下一帧自动撑高，无需干预；
-      // 内容变矮（删记录/换矮视频/输出插口减少）时，若节点底部没有用户预留的
-      // 额外空间（slack 很小），同步回缩，避免留下大片空白。
+      // ---- 新版前端（实测 ComfyUI 前端 1.59.6）----
+      // 控件带 computeLayoutSize、不带 computeSize 时，布局引擎把节点的剩余空间分给控件：
+      //   控件高度 = minHeight + 剩余空间。
+      // 所以这里只声明"内容至少需要多高"（getMinHeight）：节点被拉高时多出来的空间全给播放器，
+      // 记录帧列表（flex:1）随之变高。旧写法 domWidget.computeSize = ... 在新版里会让控件变成
+      // 固定高度、不参与剩余空间分配，拉高节点只会在底部留白。
+      const usesLayoutEngine = () => !!domWidget
+        && typeof domWidget.computeLayoutSize === "function"
+        && typeof domWidget.computeSize !== "function";
+
+      // 内容实际需要的高度（新布局引擎下用它）。直接量 DOM：各区块的真实高度 + 列表前 MAX_ROWS 行的真实高度
+      // + 容器间距。公式是按旧版前端手工校准的，换一版字号 / 行高变了就会偏，行数一多列表被截断。
+      // 列表高度按"行"累加而不是读列表自身的 scrollHeight：节点被拉高后列表会被拉伸，读它会越量越大。
+      // 量不到（元素还没挂到页面上）时退回公式。结果按 宽度 / 视频宽高比 / 行数 缓存，内容变了才重量。
+      const MAX_ROWS = 6;
+      const GAP = 6;        // 容器内各区块的间距（.vfm-container 的 gap）
+      const ROW_GAP = 4;    // 记录行之间的间距（.vfm-list 的 gap）
+      let measured = null;
+      const contentHeight = () => {
+        const width = node.size?.[0] || 430;
+        const aspect = player.videoAspect || 0;
+        const rows = player.entries.length;
+        const thumbs = player.entries.reduce((s, e) => s + (e.thumb ? 1 : 0), 0); // 缩略图是异步补抓的，到位后重量一次
+        if (measured && measured.width === width && measured.aspect === aspect && measured.rows === rows && measured.thumbs === thumbs) {
+          return measured.h;
+        }
+        let h = 0;
+        try {
+          const kids = [...container.children];
+          const list = player.listEl;
+          const shown = Math.min(rows, MAX_ROWS);
+          if (container.isConnected && list && kids.length && list.children.length === rows
+              && (shown === 0 || [...list.children].slice(0, shown).every((k) => k.offsetHeight > 0))) {
+            let content = 0;
+            for (const k of kids) {
+              if (k !== list) {
+                content += k.offsetHeight;
+                continue;
+              }
+              // 空列表：提示行的高度，至少 LIST_MIN_H
+              content += shown === 0 ? Math.max(LIST_MIN_H, list.children[0]?.offsetHeight || 0)
+                : [...list.children].slice(0, shown).reduce((s, k) => s + k.offsetHeight, 0) + (shown - 1) * ROW_GAP;
+            }
+            content += (kids.length - 1) * GAP;
+            if (content > 0) h = Math.ceil(content);
+          }
+        } catch (e) { /* 量不到就用公式 */ }
+        if (!h) h = widgetHeight(width);
+        measured = { width, aspect, rows, thumbs, h };
+        return h;
+      };
+      // 控件高度 = 内容高度 + 上下各 10 的边距 + 4 的取整余量：DOM 元素高 = 控件高 − 2×margin(10)。
+      // 视频高度带小数（宽度 × 宽高比），不留余量列表底部会被截掉 1~2 像素。
+      const contentMinH = () => contentHeight() + 24;
+      // 刚好容纳内容（没有剩余空间）时的节点高度 = 控件顶边 + 控件最小高度；
+      // 控件还没排过版（y 未知）时退回公式估算
+      const snugNodeH = () => (domWidget && domWidget.y > 0 ? domWidget.y + contentMinH() : desiredNodeH());
+
+      // ---- 用户拉高过的节点要保住高度 ----
+      // 之后记录帧增删时不再把节点缩回去，多出来的空间留给列表。
+      // 只认"用户拖角缩放"（那时 canvas.resizing_node === 本节点）；布局引擎自动撑高、本插件自己回缩都不算。
+      // 这个意图写进节点属性 PIN_PROP（随工作流一起保存），重新打开工作流时直接读，不靠估算：
+      // 加载初期控件还没排版、节点尺寸还在动画、缩略图没到位，任何"比估算高度高就算拉过"的判断都会误判。
+      const PIN_PROP = "vfm_user_height";
+      let userPinnedH = null;
+
+      // ---- 收口检查：把 refit 来不及处理的残余空隙补掉 ----
+      // refit 在记录变化的那一刻同步执行，那时输出插口刚增删、控件还没重新排版（控件顶边 y 要等
+      // 下一次排版才更新），按当时的 y 算出的贴合高度会差整数个插口行高——删一条记录后底部残留约 20px。
+      // tighten 在排版稳定后用最新的位置再贴一次。只在两种情况下收缩：新建且没被用户拉过的节点
+      // （始终贴合内容）；本轮输出插口减少过，或残留不超过一个插口行高（避免和排版互相拉扯）。
+      // 用户拉高过的（userPinnedH 有值）一律不动。返回是否实际收缩了。
+      let lastOutLen = node.outputs.length;
+      const tighten = () => {
+        if (!usesLayoutEngine() || !(domWidget?.y > 0) || userPinnedH != null) return false;
+        const removedOutputs = node.outputs.length < lastOutLen;
+        lastOutLen = node.outputs.length;
+        const target = snugNodeH();
+        const slack = node.size[1] - target;
+        if (slack > 0.5 && (node._vfmFresh || removedOutputs || slack <= SLOT_H + 4)) {
+          node.setSize([node.size[0], target]);
+          node.graph?.setDirtyCanvas?.(true, true);
+          return true;
+        }
+        return false;
+      };
+      // 排版发生在画布重绘时，而本插件的改动（输出插口增删）会触发重绘，所以收口检查在改动后
+      // 延续约 600ms、每 60ms 查一次；期间新的改动会让旧的一轮检查作废。挂在节点绘制钩子上不可靠：
+      // 其他扩展会直接覆盖 onDrawForeground（实测被徽章扩展覆盖），收口就再也不执行了。
+      let tightenSeq = 0;
+      const tightenSoon = () => {
+        if (!usesLayoutEngine()) return;
+        const seq = ++tightenSeq;
+        for (let i = 1; i <= 10; i++) {
+          setTimeout(() => { if (seq === tightenSeq) tighten(); }, i * 60);
+        }
+      };
+
+      // 第一次 refit 一定晚于 configure（所有触发源都是异步的或用户操作），所以那时属性和尺寸都已恢复
+      let pinnedInited = false;
       const refitSize = () => {
+        if (usesLayoutEngine()) {
+          if (!pinnedInited) {
+            pinnedInited = true;
+            const saved = Number(node.properties?.[PIN_PROP]);
+            // 从工作流恢复的节点带着用户保存的高度 → 沿用（新建节点没有这个属性 → 自动贴合）
+            if (Number.isFinite(saved) && saved > 0 && node.size[1] >= saved - 2) userPinnedH = node.size[1];
+          }
+          const target = snugNodeH();
+          if (target >= node.size[1]) return; // 需要更多空间：布局引擎下一帧自动撑高
+          // 节点仍不低于用户拖出来的高度 → 保留用户的高度；否则贴合内容
+          const keep = userPinnedH != null && node.size[1] >= userPinnedH - 2;
+          node.setSize([node.size[0], keep ? Math.max(target, userPinnedH) : target]);
+          node.graph?.setDirtyCanvas?.(true, true);
+          return;
+        }
+        // 旧版前端：控件高度固定，按控件底边到节点底边的空隙判断是否回缩。
+        // 布局"只增不减"：内容变高时下一帧自动撑高；内容变矮（删记录/换矮视频/输出插口减少）时，
+        // 若节点底部没有用户预留的额外空间（slack 很小），同步回缩，避免留下大片空白。
         const target = desiredNodeH();
-        if (target >= node.size[1]) return; // 长高交给布局循环
+        if (target >= node.size[1]) return;
         const w0 = node.widgets?.find((x) => x.name === "vfm_player");
         const slack = w0 ? node.size[1] - ((w0.y || 0) + (w0.computedHeight || 0)) : 0;
         if (slack >= -4 && slack < 40) {
@@ -274,21 +392,40 @@ app.registerExtension({
           }
           syncRecordOutputs(node, frames);
           refitSize();
+          tightenSoon();
           node.graph?.setDirtyCanvas?.(true, true);
         },
         onResize() {
           refitSize(); // 视频宽高比就绪/变化
+          tightenSoon();
         },
         onRefresh: () => importLatestOutput(),
       });
       node._vfmPlayer = player;
 
-      const domWidget = node.addDOMWidget("vfm_player", "vfm-player", container, {
+      domWidget = node.addDOMWidget("vfm_player", "vfm-player", container, {
         serialize: false,
         hideOnZoom: false,
+        getMinHeight: () => contentMinH(),
+        afterResize: () => {
+          if (!usesLayoutEngine() || app.canvas?.resizing_node !== node) return;
+          if (node.size[1] >= snugNodeH() + 2) {
+            // 拉得比贴合高度高：记下这个高度，并写进节点属性随工作流保存
+            userPinnedH = node.size[1];
+            node.properties[PIN_PROP] = node.size[1];
+          } else {
+            // 拖回贴合高度以内（更矮会被布局引擎顶回）：恢复自动贴合
+            userPinnedH = null;
+            if (PIN_PROP in node.properties) delete node.properties[PIN_PROP];
+          }
+        },
       });
-      domWidget.computeSize = (width) => [width, widgetHeight(width)];
+      if (!usesLayoutEngine()) {
+        // 旧版前端：沿用固定高度写法
+        domWidget.computeSize = (width) => [width, widgetHeight(width)];
+      }
       node._vfmRefit = refitSize;
+      node._vfmTighten = tighten;
 
       // ---- 加载视频与元数据（文件模式） ----
       // 记录帧恢复与视频解耦：即使没上传视频（上游输入场景），保存的记录帧也要恢复成记录行
@@ -302,6 +439,7 @@ app.registerExtension({
           player.setEntries(saved);
           syncRecordOutputs(node, player.getFrames());
           refitSize();
+          tightenSoon();
         }
       };
 

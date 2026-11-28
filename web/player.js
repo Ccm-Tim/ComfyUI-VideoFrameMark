@@ -35,7 +35,7 @@ const VFM_CSS = `
 .vfm-list-head { color:#aaa; border-top:1px solid #444; padding-top:5px; margin-top:2px; flex:none; }
 .vfm-list { display:flex; flex-direction:column; gap:4px; flex:1 1 auto; min-height:30px; overflow-y:auto; }
 .vfm-row { display:flex; align-items:center; gap:6px; background:#222;
-  border:1px solid #3d3d3d; border-radius:6px; padding:4px; }
+  border:1px solid #3d3d3d; border-radius:6px; padding:4px; min-height:64px; flex:none; }
 .vfm-thumb { width:96px; height:54px; object-fit:contain; background:#000; border-radius:4px;
   cursor:pointer; border:1px solid #555; flex:none; }
 .vfm-thumb:hover { border-color:#4f9ff5; }
