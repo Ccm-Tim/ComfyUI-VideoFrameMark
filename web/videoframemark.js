@@ -8,97 +8,17 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { VideoFramePlayer } from "./player.js";
+import {
+  NO_VIDEO_PLACEHOLDER,
+  parseFileValue,
+  hideWidget,
+  guardNativeVideoPreview,
+  ensureVideoValue,
+  syncAllPreviews,
+} from "./common.js";
 
 const NODE_TYPE = "VideoFrameMark_LoadVideo";
 const BASE_OUTPUT_COUNT = 7; // 视频/图像/音频/帧率/位深度/总帧数/记录帧图像
-// 与后端 nodes.py 的 NO_VIDEO_PLACEHOLDER 保持完全一致（修改需两处同步）。
-// 前端用它精确判断「video 控件当前值是占位符」而非真实文件，避免靠文案开头猜测。
-const NO_VIDEO_PLACEHOLDER = "（未上传视频：请接入上游输入，或上传视频文件）";
-
-/** 解析 widget 值，如 "sub/dir/xx.mp4 [input]" → { filename, subfolder, type } */
-function parseFileValue(value) {
-  let v = String(value || "");
-  let type = "input";
-  const m = v.match(/^(.*)\s*\[(\w+)\]$/);
-  if (m) {
-    v = m[1];
-    type = m[2] || "input";
-  }
-  let subfolder = "";
-  const idx = v.lastIndexOf("/");
-  if (idx >= 0) {
-    subfolder = v.slice(0, idx);
-    v = v.slice(idx + 1);
-  }
-  return { filename: v, subfolder, type };
-}
-
-function hideWidget(widget) {
-  if (!widget) return;
-  widget.hidden = true;
-  widget.computeSize = () => [0, -4];
-  if (widget.element) widget.element.style.display = "none";
-}
-
-/** 判断是否为前端自动生成的原生视频预览 widget */
-function isNativeVideoWidget(w) {
-  return !!w && (w.name === "video-preview" || (w.type === "video" && w.name !== "vfm_player"));
-}
-
-/**
- * 彻底中和原生视频预览 widget。
- * 仅设 hidden/computeSize 不够：该 widget 带 computeLayoutSize（竖屏视频会返回
- * 很大的 minHeight），litegraph 布局每帧检查控件总高并"只增不减"地撑高节点，
- * 必须连 computeLayoutSize 一起清零。
- */
-function neutralizeWidget(w) {
-  if (!w) return;
-  w.hidden = true;
-  w.computeSize = () => [0, -4];
-  w.computeLayoutSize = () => ({ minHeight: 0, minWidth: 0 });
-  if (w.element) w.element.style.display = "none";
-}
-
-function sweepNativeVideoWidgets(node) {
-  let found = false;
-  node.widgets?.forEach((w) => {
-    if (isNativeVideoWidget(w)) { neutralizeWidget(w); found = true; }
-  });
-  return found;
-}
-
-/**
- * 隐藏前端为 video_upload 自动生成的原生预览 widget（v0.33.3 中名为 video-preview）。
- * 该 widget 在执行完成/视频元数据就绪后才被创建，可能晚于节点创建数秒，
- * 因此包装 addDOMWidget 即时拦截 + 短轮询兜底，双保险。
- */
-function guardNativeVideoPreview(node) {
-  // 已存在的立即处理
-  sweepNativeVideoWidgets(node);
-  // 拦截之后任何时刻创建的原生预览 widget
-  if (!node._vfmAddDOMWidgetWrapped) {
-    node._vfmAddDOMWidgetWrapped = true;
-    const orig = node.addDOMWidget.bind(node);
-    node.addDOMWidget = function (name, type, element, options) {
-      const w = orig(name, type, element, options);
-      if (isNativeVideoWidget(w)) {
-        neutralizeWidget(w);
-        node.graph?.setDirtyCanvas?.(true, true);
-      }
-      return w;
-    };
-  }
-  // 兜底：少数路径不经过 addDOMWidget，短轮询补刀
-  let attempts = 0;
-  const tryHide = () => {
-    if (sweepNativeVideoWidgets(node)) {
-      node.setSize([node.size[0], node.size[1]]); // 触发重排
-      return;
-    }
-    if (++attempts < 40) setTimeout(tryHide, 150);
-  };
-  tryHide();
-}
 
 /**
  * 同步记录帧独立输出插口（BASE_OUTPUT_COUNT 之后，每个记录帧一个 IMAGE 输出）。
@@ -158,6 +78,27 @@ app.registerExtension({
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
+
+    // 右键菜单：本节点从头播放 / 同步预览（所有视频从头播放，含 VHS 预览）
+    const origMenu = nodeType.prototype.getExtraMenuOptions;
+    nodeType.prototype.getExtraMenuOptions = function (node, options) {
+      const r = origMenu?.apply(this, arguments);
+      options.push({
+        content: "▶ 从头播放（本节点预览）",
+        callback: () => {
+          const p = this._vfmPlayer;
+          if (p && p.video && p.video.src) p.seekToFrame(0, true);
+        },
+      });
+      options.push({
+        content: "⏱ 同步预览（所有视频从头播放）",
+        callback: () => {
+          const n = syncAllPreviews();
+          if (!n) this._vfmPlayer?.showHint("画布上没有正在预览的视频");
+        },
+      });
+      return r;
+    };
 
     // ---- 旧版工作流迁移：修正 widgets_values 错位 ----
     // 前端自动添加的 upload / video-preview 控件会随工作流序列化（值为 "image"、"" 等），
@@ -232,7 +173,7 @@ app.registerExtension({
       // 避免"预留高度 > 实际渲染高度"在节点底部留出空白。
       const VIDEO_MAX_H = 300;
       const ROW_H = 68;      // 记录行 64 + 行距 4
-      const FIXED_H = 122;   // 播放条+信息行+跳转行+列表头+容器间距（实测校准）
+      const FIXED_H = 158;   // 播放条+信息行+起始帧行+结束帧行+列表头+容器间距（实测校准；可量 DOM 时以实测为准）
       const LIST_MIN_H = 30; // 空列表提示行
       const SIDE_PAD = 20;   // DOM widget 左右内边距（实测：节点宽430 → 内容宽410）
       const SLOT_H = 20;     // 每个输出插口占的纵向空间（实测）
@@ -524,21 +465,9 @@ app.registerExtension({
       // 上传/拖入视频后 combo 值更新有延迟，稍作等待再加载
       setTimeout(loadVideo, 100);
 
-      // 给 video 控件值兜底：input 目录无视频时组合框可能无值，序列化丢键会导致
-      // 服务端 "Required input is missing: video"（即使已接入上游输入）；
-      // 值不在可选列表（如工作流从别处拷来）时静默改成第一个可选项，
-      // 消除前端"值无效"的节点红框提示。
-      const ensureVideoValue = () => {
-        if (videoWidget._vfmKeepValue) return; // 刚导入的 output 视频真实存在于 input，保留
-        const vals = typeof videoWidget.options?.values === "function"
-          ? videoWidget.options.values() : videoWidget.options?.values;
-        const cur = videoWidget.value;
-        if (cur == null || (Array.isArray(vals) && vals.length && !vals.includes(cur))) {
-          videoWidget.value = (Array.isArray(vals) && vals[0]) ?? "";
-        }
-      };
-      ensureVideoValue();
-      setTimeout(ensureVideoValue, 500);
+      // video combo 值兜底（共享实现见 common.js）；刚导入的 output 视频用 _vfmKeepValue 豁免
+      ensureVideoValue(videoWidget, !!videoWidget._vfmKeepValue);
+      setTimeout(() => ensureVideoValue(videoWidget, !!videoWidget._vfmKeepValue), 500);
 
       // 给一个合适的初始尺寸（高度按内容公式计算，避免初始即留白）
       const initH = desiredNodeH();

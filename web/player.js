@@ -26,7 +26,12 @@ const VFM_CSS = `
 .vfm-btn { background:#2a2a2a; color:#ddd; border:1px solid #555; border-radius:5px;
   padding:3px 10px; font-size:12px; cursor:pointer; white-space:nowrap; }
 .vfm-btn:hover { background:#3a3a3a; border-color:#888; }
-.vfm-slider { flex:1; min-width:60px; accent-color:#4f9ff5; cursor:pointer; }
+.vfm-slider { flex:1; min-width:60px; -webkit-appearance:none; appearance:none; background:transparent; cursor:pointer; height:16px; }
+.vfm-slider::-webkit-slider-runnable-track { height:6px; border-radius:3px;
+  background:var(--vfm-track, linear-gradient(to right,#4f9ff5 0%,#3d3d3d 0%)); }
+.vfm-slider::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px;
+  margin-top:-4px; border-radius:50%; background:#4f9ff5; box-shadow:0 0 0 2px rgba(0,0,0,.45); cursor:grab; }
+.vfm-slider:active::-webkit-slider-thumb { cursor:grabbing; }
 .vfm-label { color:#9fd3ff; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .vfm-refresh-btn { margin-left:auto; }
 .vfm-seek-row { display:flex; align-items:center; gap:6px; }
@@ -45,6 +50,9 @@ const VFM_CSS = `
   padding:2px 8px; cursor:pointer; font-size:12px; flex:none; }
 .vfm-del:hover { background:#4a2222; }
 .vfm-empty { color:#666; padding:4px 2px; }
+/* 精简模式（无记录帧列表）：拉高节点后的剩余空间全部给视频区（配合新版布局引擎） */
+.vfm-container.vfm-simple .vfm-video-wrap { flex:1 1 auto; min-height:0; }
+.vfm-container.vfm-simple .vfm-video { max-height:none; height:100%; }
 `;
 
 let _vfmStyleInjected = false;
@@ -64,8 +72,19 @@ export class VideoFramePlayer {
   constructor(container, opts = {}) {
     injectStyle();
     this.opts = opts;
+    // records: false 时构建精简版播放器（无记录帧按钮/列表），供只需播放定位的节点使用
+    this.showRecords = opts.records !== false;
     this.fps = 0;
     this.totalFrames = 0;
+    this.endFrame = null;     // 播放区间结束帧（null = 播到视频结尾）；到达后自动暂停并定格
+    this._rangeRaf = 0;
+    this.extraInfo = null;    // 扩展层写入的输出换算信息（如「输出 294帧 @24fps·12.25s」）
+    // 区间循环：点「到该帧结束」后置 true——播到结束帧自动跳回「跳转至帧」起始帧继续播，
+    // 直到用户点暂停/点视频画面；拖动滑块、改起始/结束帧也会退出循环。
+    this._rangeLoop = false;
+    // 输出坐标系映射（setTimeline 设置）：输出帧 k = 重采样序列的第 skip+k*every 帧，
+    // 其源帧号 = floor((skip+k*every) * fpsSrc / R)。null = 预览即原片时间线。
+    this._tl = null;
     this.videoAspect = 0;      // 高/宽，用于外层计算控件高度
     this.entries = [];        // [{ frame:number, thumb:string|null }]
     this._dragging = false;
@@ -81,10 +100,18 @@ export class VideoFramePlayer {
   // ---------------------------------------------------------------- DOM
   _build(container) {
     container.classList.add("vfm-container");
+    if (!this.showRecords) container.classList.add("vfm-simple");
+    const recordBtnHtml = this.showRecords
+      ? `<button class="vfm-record-btn" title="记录当前画面所在帧（未加载视频时按「跳转至帧」输入框的帧数添加）">◉ 记录帧</button>`
+      : "";
+    const listHtml = this.showRecords
+      ? `<div class="vfm-list-head">记录帧列表（点击缩略图跳转，可改帧数 / 删除）</div>
+         <div class="vfm-list"><div class="vfm-empty">暂无记录帧</div></div>`
+      : "";
     container.innerHTML = `
       <div class="vfm-video-wrap">
         <video class="vfm-video" preload="auto" playsinline></video>
-        <button class="vfm-record-btn" title="记录当前画面所在帧（未加载视频时按「跳转至帧」输入框的帧数添加）">◉ 记录帧</button>
+        ${recordBtnHtml}
         <div class="vfm-frame-badge">帧 - / - · -</div>
       </div>
       <div class="vfm-controls">
@@ -92,7 +119,9 @@ export class VideoFramePlayer {
         <input type="range" class="vfm-slider" min="0" max="0" step="1" value="0">
       </div>
       <div class="vfm-controls">
-        <span class="vfm-label">未加载视频也可添加记录帧；加载后可按帧拖动播放</span>
+        <span class="vfm-label">${this.showRecords
+          ? "未加载视频也可添加记录帧；加载后可按帧拖动播放"
+          : "加载后可拖动进度条逐帧查看（拖动时显示秒数与帧号）"}</span>
         <button class="vfm-btn vfm-refresh-btn" title="在 output 目录中找最近生成的视频，复制到 input 并加载到本节点（与手动上传效果相同）">⟳ 最新输出</button>
       </div>
       <div class="vfm-seek-row">
@@ -101,12 +130,17 @@ export class VideoFramePlayer {
         <button class="vfm-btn vfm-seek-btn">定位</button>
         <button class="vfm-btn vfm-seek-play-btn">从该帧播放</button>
       </div>
-      <div class="vfm-list-head">记录帧列表（点击缩略图跳转，可改帧数 / 删除）</div>
-      <div class="vfm-list"><div class="vfm-empty">暂无记录帧</div></div>
+      <div class="vfm-seek-row">
+        <span>结束帧</span>
+        <input type="number" class="vfm-num-input vfm-end-input" min="0" step="1" value="0">
+        <button class="vfm-btn vfm-end-locate-btn" title="跳转到结束帧（暂停定格）">定位</button>
+        <button class="vfm-btn vfm-end-play-btn" title="从上方「跳转至帧」的起始帧播放，到本结束帧后自动回到起始帧循环播放；点暂停停止">▶ 到该帧结束</button>
+      </div>
+      ${listHtml}
     `;
     const $ = (sel) => container.querySelector(sel);
     this.video = $(".vfm-video");
-    this.recordBtn = $(".vfm-record-btn");
+    this.recordBtn = this.showRecords ? $(".vfm-record-btn") : null;
     this.badge = $(".vfm-frame-badge");
     this.playBtn = $(".vfm-play");
     this.slider = $(".vfm-slider");
@@ -115,23 +149,36 @@ export class VideoFramePlayer {
     this.seekInput = $(".vfm-seek-input");
     this.seekBtn = $(".vfm-seek-btn");
     this.seekPlayBtn = $(".vfm-seek-play-btn");
-    this.listEl = $(".vfm-list");
+    this.endInput = $(".vfm-end-input");
+    this.endLocateBtn = $(".vfm-end-locate-btn");
+    this.endPlayBtn = $(".vfm-end-play-btn");
+    this.listEl = this.showRecords ? $(".vfm-list") : null;
 
-    // 播放 / 暂停
-    this.playBtn.addEventListener("click", () => {
-      if (this.video.paused) this.video.play(); else this.video.pause();
-    });
+    // 播放 / 暂停：用户主动暂停（按钮 / 点击画面）即退出区间循环；
+    // 设了结束帧且已停在/越过结束帧时，点播放回到「跳转至帧」起始处再播
+    const togglePlay = () => {
+      if (this.video.paused) {
+        if (this.endFrame != null && this.totalFrames > 0
+            && this.currentFrame() >= this.endFrame) {
+          this._seekTimeOnly(parseInt(this.seekInput.value, 10) || 0);
+        }
+        this.video.play();
+      } else {
+        this._rangeLoop = false;
+        this.video.pause();
+      }
+    };
+    this.playBtn.addEventListener("click", togglePlay);
     this.video.addEventListener("play", () => { this.playBtn.textContent = "⏸ 暂停"; });
     this.video.addEventListener("pause", () => { this.playBtn.textContent = "▶ 播放"; });
     this.video.addEventListener("ended", () => { this.playBtn.textContent = "▶ 播放"; });
-    this.video.addEventListener("click", () => {
-      if (this.video.paused) this.video.play(); else this.video.pause();
-    });
+    this.video.addEventListener("click", togglePlay);
 
     // 帧级滑块：拖动时实时定位（rAF 节流，避免解码风暴），拖完恢复原播放状态
     this.slider.addEventListener("pointerdown", (e) => {
       this._dragging = true;
       this._wasPlaying = !this.video.paused;
+      this._rangeLoop = false; // 用户手动拖动 = 接管播放位置，退出区间循环
       this.video.pause();
       // 指针捕获：保证在滑块外松手也能收到 pointerup，_dragging 不卡死
       try { this.slider.setPointerCapture(e.pointerId); } catch (_) { /* 忽略 */ }
@@ -165,6 +212,16 @@ export class VideoFramePlayer {
       if (this._labelRaf) return;
       this._labelRaf = requestAnimationFrame(() => {
         this._labelRaf = 0;
+        // 播放区间：到达结束帧——区间循环开启时跳回起始帧继续播；否则暂停并定格在结束帧
+        if (!this._dragging && !this.video.paused && this.endFrame != null
+            && this.currentFrame() >= this.endFrame) {
+          if (this._rangeLoop) {
+            this._seekTimeOnly(parseInt(this.seekInput.value, 10) || 0);
+          } else {
+            this.video.pause();
+            this._seekTimeOnly(this.endFrame);
+          }
+        }
         if (!this._dragging) {
           this.slider.value = String(this.currentFrame());
         }
@@ -192,8 +249,20 @@ export class VideoFramePlayer {
       this.seekToFrame(parseInt(this.seekInput.value, 10) || 0, true);
     });
 
-    // 记录帧
-    this.recordBtn.addEventListener("click", () => this.recordCurrentFrame());
+    // 结束帧行：定位 / 播放到该帧结束
+    this.endLocateBtn.addEventListener("click", () => {
+      this.seekToFrame(parseInt(this.endInput.value, 10) || 0, false);
+    });
+    this.endPlayBtn.addEventListener("click", () => this.playUntilEnd());
+
+    // 起始/结束帧改动时刷新播放条上的区间标记；改区间即退出循环（区间已变，循环无意义）
+    this.seekInput.addEventListener("input", () => { this._rangeLoop = false; this._updateRangeStyle(); });
+    this.endInput.addEventListener("input", () => { this._rangeLoop = false; this._updateRangeStyle(); });
+
+    // 记录帧（精简模式下无此按钮）
+    if (this.recordBtn) {
+      this.recordBtn.addEventListener("click", () => this.recordCurrentFrame());
+    }
 
     // 「⟳ 最新输出」：导入 output 最新视频（具体逻辑由扩展层 onRefresh 实现）
     this.refreshBtn.addEventListener("click", async () => {
@@ -231,13 +300,19 @@ export class VideoFramePlayer {
     if (w && h) this.videoAspect = h / w;
     this._capCache.clear(); // 换视频后旧截帧缓存失效
     this._clearPendingSeek(); // 换视频时终止旧视频上可能卡住的 seek 链
+    this._rangeLoop = false; // 换视频后旧区间作废，退出循环
     this.video.src = url;
     this.slider.max = String(Math.max(0, this.totalFrames - 1));
     this.slider.value = "0";
     this.seekInput.max = String(Math.max(0, this.totalFrames - 1));
+    // 播放区间复位：起始帧 0、结束帧 = 视频最后一帧（换视频后旧区间作废）
+    this.endFrame = this.totalFrames > 0 ? Math.max(0, this.totalFrames - 1) : null;
+    this.endInput.max = String(Math.max(0, this.totalFrames - 1));
+    this.endInput.value = String(Math.max(0, this.totalFrames - 1));
+    this.seekInput.value = "0";
     // 已有记录帧按新视频结算：超出总帧数的记录回退钳位到最大帧（写回），
-    // 未超出的保持帧数；全部记录按新视频重新截取缩略图
-    if (this.entries.length) {
+    // 未超出的保持帧数；全部记录按新视频重新截取缩略图（精简模式无记录帧）
+    if (this.showRecords && this.entries.length) {
       let changed = false;
       this.entries.forEach((e) => {
         const f = this.clampFrame(e.frame);
@@ -250,24 +325,99 @@ export class VideoFramePlayer {
     this._updateLabel();
   }
 
+  /**
+   * 「到该帧结束」：把输入框的帧设为播放区间终点，并从上方「跳转至帧」的
+   * 起始帧开始播放，到达终点后**自动跳回起始帧循环播放**，直到用户点暂停
+   * （按钮 / 点击画面）、拖动滑块或修改起始/结束帧。
+   * 结束帧早于起始帧时不设置并提示；无视频时不设置（播放无意义）。
+   */
+  playUntilEnd() {
+    const start = Math.max(0, parseInt(this.seekInput.value, 10) || 0);
+    let end = parseInt(this.endInput.value, 10) || 0;
+    end = this.clampFrame(end);
+    if (this.totalFrames > 0 && end < start) {
+      this.showHint(`结束帧 ${end} 不能早于播放起始帧 ${start}`);
+      return;
+    }
+    if (!(this.totalFrames > 0)) {
+      this.showHint("请先加载视频再设置播放区间");
+      return;
+    }
+    this.endFrame = end;
+    this.endInput.value = String(end);
+    this._rangeLoop = end > start; // 起止相同没有可循环的区间，按单帧定格处理
+    this.showHint(`循环播放区间：帧 ${start} → 帧 ${end}（点暂停停止）`);
+    this.seekToFrame(start, true);
+  }
+
+  /**
+   * 把时间线重标定为「输出坐标系」（供重采样预览使用）：
+   *   spec = { fps: 显示帧率, total: 输出帧数,
+   *            map: { R: 采样基准帧率(0则用fpsSrc), skip, every, fpsSrc } | null }
+   * 帧号/滑块/区间全部按输出帧数与输出帧率换算；底层仍是同一个视频元素——
+   * 输出帧 k 定位到源帧 floor((skip+k*every)*fpsSrc/R)，真实时长不变。
+   * map 为 null 时预览即原片时间线（输出帧 k = 源帧 k）。
+   */
+  setTimeline(spec) {
+    const fps = Number(spec?.fps) || 0;
+    const total = Math.floor(Number(spec?.total) || 0);
+    if (!(fps > 0) || !(total > 0)) return;
+    const m = spec.map || null;
+    this._tl = m ? {
+      R: Number(m.R) || Number(m.fpsSrc) || fps,
+      skip: Math.max(0, Number(m.skip) || 0),
+      every: Math.max(1, Number(m.every) || 1),
+      fpsSrc: Number(m.fpsSrc) || fps,
+    } : null;
+    this.fps = fps;
+    this.totalFrames = total;
+    this.slider.max = String(total - 1);
+    if (Number(this.slider.value) > total - 1) this.slider.value = String(total - 1);
+    this.seekInput.max = String(total - 1);
+    if (parseInt(this.seekInput.value, 10) > total - 1) this.seekInput.value = String(total - 1);
+    this.endInput.max = String(total - 1);
+    if (parseInt(this.endInput.value, 10) > total - 1) this.endInput.value = String(total - 1);
+    if (this.endFrame == null || this.endFrame > total - 1) this.endFrame = total - 1;
+    this._updateLabel();
+  }
+
   // ---------------------------------------------------------------- 帧定位
   clampFrame(frame) {
     const f = Math.max(0, Math.round(Number(frame) || 0));
     return this.totalFrames > 0 ? Math.min(f, this.totalFrames - 1) : f;
   }
 
+  /** 输出帧 k 的源时间（秒）。无映射时 = (k+0.5)/fps（帧中点）；
+   *  有映射时输出帧 k 对应重采样序列第 skip+k*every 项，
+   *  其源帧号 = floor((skip+k*every)*fpsSrc/R)，取该源帧的中点时间。 */
+  _frameToTime(frame) {
+    const f = this.clampFrame(frame);
+    if (this._tl) {
+      const { R, skip, every, fpsSrc } = this._tl;
+      const j = skip + f * every;
+      const srcFrame = Math.floor(j * fpsSrc / R);
+      return (srcFrame + 0.5) / fpsSrc;
+    }
+    return (f + 0.5) / this.fps;
+  }
+
   currentFrame() {
     if (!this.fps) return 0;
+    if (this._tl) {
+      const { R, skip, every } = this._tl;
+      // 反演：源时间 t 所处的输出帧 k = floor((t*R - skip) / every)，钳位到序列范围
+      const k = Math.floor((this.video.currentTime * R - skip) / every + 1e-6);
+      return this.clampFrame(k);
+    }
     // 帧 N 覆盖时间区间 [N/fps, (N+1)/fps)，用 floor 与 seek 中点策略保持一致
     return this.clampFrame(Math.floor(this.video.currentTime * this.fps + 1e-4));
   }
 
-  /** 仅改 currentTime（不改变播放状态）；取帧中点规避边界浮点误差 */
+  /** 仅改 currentTime（不改变播放状态）；落到该帧的源帧中点，规避边界浮点误差 */
   _seekTimeOnly(frame) {
     if (!this.fps) return;
-    const f = this.clampFrame(frame);
     const duration = this.video.duration || Infinity;
-    this.video.currentTime = Math.min((f + 0.5) / this.fps, Math.max(0, duration - 1e-4));
+    this.video.currentTime = Math.min(this._frameToTime(frame), Math.max(0, duration - 1e-4));
   }
 
   /**
@@ -326,7 +476,57 @@ export class VideoFramePlayer {
     const total = this.totalFrames || "?";
     this.badge.textContent = `帧 ${cur} / ${total} · ${t.toFixed(2)}s`;
     this.label.textContent = `帧 ${cur} / 共 ${total} 帧 · ${t.toFixed(2)}s` +
-      (this.fps ? ` · ${Number(this.fps.toFixed(3))} fps` : "");
+      (this.fps ? ` · ${Number(this.fps.toFixed(3))} fps` : "") +
+      (this.endFrame != null && this.totalFrames > 0 && this.endFrame < this.totalFrames - 1
+        ? ` · 播放至帧 ${this.endFrame}` : "") +
+      (this.extraInfo ? ` · ${this.extraInfo}` : "");
+    this._updateRangeStyle();
+  }
+
+  /**
+   * 在播放条轨道上绘制播放区间：
+   * 起始帧标记（白）+ 结束帧标记（橙）+ 区间淡蓝带 + 已播放进度（蓝）。
+   * 实现：接管轨道背景，按位置生成动态 linear-gradient（每次信息刷新时重算，
+   * 已由 rAF 节流）；火狐等不支持 webkit 轨道样式的浏览器保持原生外观。
+   */
+  _updateRangeStyle() {
+    if (this._rangeRaf) return;
+    this._rangeRaf = requestAnimationFrame(() => {
+      this._rangeRaf = 0;
+      const slider = this.slider;
+      if (!(this.totalFrames > 1)) {
+        slider.style.removeProperty("--vfm-track");
+        return;
+      }
+      const total = this.totalFrames - 1;
+      // 位置一律按输出坐标系帧号均分：滑块/已播放进度/起止标记同属一个坐标系。
+      // （之前按源时间占比计算——设了帧数读取上限后时间线只覆盖源片段，
+      //   源时间占比会把标记推到错误位置，例如末帧 300/300 应在 100% 却落到 ~58%）
+      const pctOf = (f) => Math.max(0, Math.min(100, (f / Math.max(1, total)) * 100));
+      const cur = pctOf(this.currentFrame());
+      const s = pctOf(parseInt(this.seekInput.value, 10) || 0);
+      const e = pctOf(parseInt(this.endInput.value, 10) || 0);
+      const bandA = Math.min(s, e), bandB = Math.max(s, e);
+      const hasBand = bandB > bandA;
+      const colorAt = (p) => {
+        if (Math.abs(p - s) <= 0.35) return "#e8f4ff";  // 起始帧标记（白）
+        if (Math.abs(p - e) <= 0.35) return "#ffb74d";  // 结束帧标记（橙）
+        if (p <= cur) return "#4f9ff5";                 // 已播放
+        if (hasBand && p >= bandA && p <= bandB) return "rgba(79,159,245,.30)"; // 区间带
+        return "#3d3d3d";
+      };
+      const bounds = new Set([0, 100, cur, s, e, bandA, bandB,
+        s - 0.35, s + 0.35, e - 0.35, e + 0.35]);
+      const pts = [...bounds].filter((p) => p >= 0 && p <= 100)
+        .sort((a, b) => a - b);
+      const stops = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const col = colorAt((pts[i] + pts[i + 1]) / 2);
+        stops.push(`${col} ${pts[i]}%`, `${col} ${pts[i + 1]}%`);
+      }
+      stops.push(`${colorAt(100)} 100%`);
+      slider.style.setProperty("--vfm-track", `linear-gradient(to right,${stops.join(",")})`);
+    });
   }
 
   // ---------------------------------------------------------------- 缩略图
@@ -392,7 +592,7 @@ export class VideoFramePlayer {
       const onError = () => finish(null);
       hv.addEventListener("seeked", onSeeked);
       hv.addEventListener("error", onError);
-      const target = (this.clampFrame(frame) + 0.5) / this.fps;
+      const target = this._frameToTime(frame);
       if (hv.dataset.vfmSrc !== this.video.src) {
         hv.dataset.vfmSrc = this.video.src;
         hv.src = this.video.src;
@@ -412,6 +612,7 @@ export class VideoFramePlayer {
    * 无视频时也允许添加：帧数取「跳转至帧」输入框的值，缩略图留空（待视频就绪后自动补抓）。
    */
   recordCurrentFrame() {
+    if (!this.showRecords) return;
     const hasVideo = !!this.video.src && this.totalFrames > 0;
     const frame = hasVideo
       ? this.currentFrame()
@@ -437,6 +638,7 @@ export class VideoFramePlayer {
 
   /** 恢复记录帧（如从工作流读取）。无视频也能建立记录行；有视频则补抓缩略图 */
   setEntries(frames) {
+    if (!this.showRecords) return;
     let changed = false;
     this.entries = (frames || [])
       .map((v) => (typeof v === "object" && v !== null ? v.frame : v))
@@ -460,7 +662,7 @@ export class VideoFramePlayer {
   }
 
   _renderList() {
-    if (!this.entries.length) {
+    if (!this.listEl || !this.entries.length) {
       this.listEl.innerHTML = `<div class="vfm-empty">暂无记录帧</div>`;
       return;
     }
